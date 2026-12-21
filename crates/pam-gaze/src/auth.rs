@@ -129,7 +129,7 @@ async fn verify_within(
     // Running out of budget drops the attempt mid-flight, and its release guard would spawn
     // onto a runtime this call is about to drop. Give the daemon its camera back explicitly.
     if !matches!(verdict, Verdict::Reached(AuthOutcome::Match, _)) {
-        let _ = proxy.release().await;
+        let _ = bounded(proxy.release()).await;
     }
     verdict
 }
@@ -223,18 +223,26 @@ unsafe fn do_authenticate_sequential(pamh: PamHandle, flags: c_int, options: Pam
     let is_polkit = matches!(service, Some(ref s) if s == "polkit-1");
 
     let matched = rt.block_on(async {
-        let (config, proxy) = setup_auth_env().await.ok_or(PAM_AUTHINFO_UNAVAIL)?;
+        let (config, proxy) = bounded(setup_auth_env())
+            .await
+            .flatten()
+            .ok_or(PAM_AUTHINFO_UNAVAIL)?;
         if confirmation_requires_fallback(Some(&config.auth), service.as_deref()) {
             return Err(PAM_IGNORE);
         }
 
-        match enrollment_disposition(has_enrolled_faces_on(&proxy, &username).await) {
+        let enrolled = bounded(has_enrolled_faces_on(&proxy, &username))
+            .await
+            .ok_or(PAM_AUTHINFO_UNAVAIL)?;
+        match enrollment_disposition(enrolled) {
             EnrollmentDisposition::Ignore => return Err(PAM_IGNORE),
             EnrollmentDisposition::Unavailable => return Err(PAM_AUTHINFO_UNAVAIL),
             EnrollmentDisposition::Continue => {}
         }
 
-        let pam_internal = gaze_core::dbus::get_pam_internal(&proxy).await;
+        let pam_internal = bounded(gaze_core::dbus::get_pam_internal(&proxy))
+            .await
+            .unwrap_or_default();
         let is_internal = service
             .as_deref()
             .is_some_and(|s| is_service_internal(s, &pam_internal));
@@ -488,6 +496,17 @@ fn log_keyring_failure(
 
 const PROMPT_RETIRE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROMPT_SIGNAL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Bound on each daemon round trip outside the camera budget. These calls are
+/// answered in milliseconds; without a bound, a gazed that holds its bus name but
+/// stops answering keeps the PAM stack, and the password fallback after it,
+/// waiting until the daemon recovers.
+const DAEMON_CALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Runs one daemon round trip under [`DAEMON_CALL_TIMEOUT`]; `None` when it ran out.
+async fn bounded<T>(call: impl std::future::Future<Output = T>) -> Option<T> {
+    timeout(DAEMON_CALL_TIMEOUT, call).await.ok()
+}
 
 async fn authenticate_biometric_with_timeout(
     proxy: &GazeProxy<'static>,
@@ -778,19 +797,24 @@ unsafe fn do_authenticate_simultaneous(
         Err(code) => return code,
     };
 
-    let Some((config, proxy)) = rt.block_on(setup_auth_env()) else {
+    let Some((config, proxy)) = rt.block_on(bounded(setup_auth_env())).flatten() else {
         return PAM_AUTHINFO_UNAVAIL;
     };
     if confirmation_requires_fallback(Some(&config.auth), service.as_deref()) {
         return PAM_IGNORE;
     }
-    match enrollment_disposition(rt.block_on(has_enrolled_faces_on(&proxy, &username))) {
+    let Some(enrolled) = rt.block_on(bounded(has_enrolled_faces_on(&proxy, &username))) else {
+        return PAM_AUTHINFO_UNAVAIL;
+    };
+    match enrollment_disposition(enrolled) {
         EnrollmentDisposition::Ignore => return PAM_IGNORE,
         EnrollmentDisposition::Unavailable => return PAM_AUTHINFO_UNAVAIL,
         EnrollmentDisposition::Continue => {}
     }
 
-    let pam_internal = rt.block_on(gaze_core::dbus::get_pam_internal(&proxy));
+    let pam_internal = rt
+        .block_on(bounded(gaze_core::dbus::get_pam_internal(&proxy)))
+        .unwrap_or_default();
     let is_internal = service
         .as_deref()
         .is_some_and(|s| is_service_internal(s, &pam_internal));
@@ -1449,6 +1473,18 @@ mod tests {
         );
         assert_eq!(password_required_message(true), GAZE_MSG_PASSWORD_REQUIRED);
         assert_eq!(password_required_message(false), FACE_PASSWORD_REQUIRED);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_never_answers_is_given_up_on() {
+        let started = tokio::time::Instant::now();
+        assert_eq!(bounded(std::future::pending::<()>()).await, None);
+        assert_eq!(started.elapsed(), DAEMON_CALL_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_answers_is_passed_through() {
+        assert_eq!(bounded(async { 7 }).await, Some(7));
     }
 
     #[tokio::test(start_paused = true)]
